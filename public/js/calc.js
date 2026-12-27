@@ -29,15 +29,56 @@ const st = { mode: 'single', cat: 'ind', dests: [], addons: new Set() };
 
 window.dataLayer = window.dataLayer || [];
 
+/* Set semula setiap kali, supaya nilai event lama tak terbawa ke event baharu dalam GTM */
+const TRACK_RESET = {
+  trip_type: undefined, travel_area: undefined, traveller_category: undefined,
+  destination: undefined, trip_days: undefined, addons: undefined,
+  plan_name: undefined, value: undefined, error_type: undefined
+};
+
 const trackEvent = (event, params = {}) => {
   window.dataLayer.push({
     event,
+    ...TRACK_RESET,
     ...params
   });
 };
 
+/* Pilihan semasa dalam kalkulator. Tarikh sebenar dan maklumat peribadi tidak dihantar. */
+const tripParams = (area, n) => ({
+  product_type: 'travel_takaful',
+  trip_type: st.mode,
+  travel_area: area ? AREA_SHORT[area] : undefined,
+  traveller_category: st.cat,
+  destination: st.mode === 'annual' ? undefined : ([...st.dests].sort().join(', ').slice(0, 100) || undefined),
+  trip_days: n || undefined,
+  addons: [...st.addons].sort().join(', ') || 'tiada'
+});
+
+/* Tunggu pengguna berhenti mengubah pilihan, dan hantar setiap kombinasi sekali sahaja */
+const trackSent = new Set();
+let trackTimer = null, trackPending = null;
+function flushTrack() {
+  clearTimeout(trackTimer);
+  if (!trackPending) return;
+  const [event, params] = trackPending;
+  trackPending = null;
+  const key = event + JSON.stringify(params);
+  if (trackSent.has(key)) return;
+  trackSent.add(key);
+  trackEvent(event, params);
+}
+function queueTrack(event, params) {
+  clearTimeout(trackTimer);
+  trackPending = [event, params];
+  trackTimer = setTimeout(flushTrack, 1500);
+}
+function cancelTrack() { clearTimeout(trackTimer); trackPending = null; }
+addEventListener('pagehide', flushTrack);
+
+let lastQuote = null; // harga setiap plan yang sedang dipaparkan
+
 let calculatorStarted = false;
-let quoteGenerated = false;
 
 form.addEventListener('input', () => {
   if (calculatorStarted) return;
@@ -220,15 +261,18 @@ function update() {
   refreshAddons(area, annual);
   plansEl.innerHTML = '';
   fineEl.hidden = true;
+  cancelTrack();
+  lastQuote = null;
+  const trackError = type => queueTrack('quote_error', { ...tripParams(area, n), error_type: type });
 
   let n = null;
   if (!annual) {
-    if (bad.length) { setMsg(`<b>${esc(bad.join(', '))}</b> dikecualikan dan tidak dilindungi TripCare 360. Buang negara ini untuk teruskan.`, 'err'); return; }
+    if (bad.length) { setMsg(`<b>${esc(bad.join(', '))}</b> dikecualikan dan tidak dilindungi TripCare 360. Buang negara ini untuk teruskan.`, 'err'); trackError('negara_dikecualikan'); return; }
     if (depEl.value && retEl.value) {
       n = (utc(retEl.value) - utc(depEl.value)) / 864e5 + 1;
-      if (n < 1) { setMsg('Tarikh balik mesti sama atau selepas tarikh pergi.', 'err'); return; }
-      if (area === 1 && n > 30) { setMsg('Plan domestik maksimum 30 hari setiap trip.', 'err'); return; }
-      if (area > 1 && n > 180) { setMsg('Plan antarabangsa maksimum 180 hari setiap trip. Pilih plan Annual jika anda kerap bermusafir.', 'err'); return; }
+      if (n < 1) { setMsg('Tarikh balik mesti sama atau selepas tarikh pergi.', 'err'); trackError('tarikh_tidak_sah'); return; }
+      if (area === 1 && n > 30) { setMsg('Plan domestik maksimum 30 hari setiap trip.', 'err'); trackError('melebihi_30_hari'); return; }
+      if (area > 1 && n > 180) { setMsg('Plan antarabangsa maksimum 180 hari setiap trip. Pilih plan Annual jika anda kerap bermusafir.', 'err'); trackError('melebihi_180_hari'); return; }
     }
     if (!depEl.value || !retEl.value || !area) {
       const miss = [];
@@ -241,6 +285,7 @@ function update() {
 
   const plans = area === 1 ? [DOMESTIC] : PLANS;
   const sel = ADDONS.filter(a => st.addons.has(a.id));
+  const totals = {};
   const cards = plans.map((p, i) => {
     const col = colOf(p, area);
     const base = price(RATES[st.cat], col, n, annual);
@@ -252,6 +297,7 @@ function update() {
       if (v != null) { lines.push([a.name, v]); total += v; }
     });
     total = round2(total);
+    totals[p.id] = total;
     const msg = waMessage(p, total, area, n, lines);
     return `<article class="plan ${p.id}" style="--d:${i * 0.1}s">
       <span class="plan-tag">${p.name}</span>
@@ -273,6 +319,7 @@ function update() {
 
   if (cards.every(c => c === null)) {
     setMsg(annual && st.cat === 'senior' ? 'Plan Annual domestik tidak tersedia untuk warga emas. Pilih Single Trip atau kawasan antarabangsa.' : 'Kombinasi ini tidak tersedia. Cuba tukar pilihan anda.', 'err');
+    trackError('kombinasi_tiada');
     return;
   }
 
@@ -281,20 +328,11 @@ function update() {
   plansEl.innerHTML = cards.filter(Boolean).join('');
   fineEl.hidden = false;
   fineEl.textContent = 'Harga indikatif berdasarkan brosur TripCare 360 Takaful (Etiqa), belum termasuk cukai kerajaan dan duti setem RM10 bagi setiap sijil. Caruman akhir disahkan semasa pendaftaran.';
-/* Tracking quotation berjaya */
 
-if (!quoteGenerated && plansEl.querySelector('.plan')) {
-
-  quoteGenerated = true;
-
-  trackEvent('quote_generated', {
-    product_type: 'travel_takaful',
-    trip_type: st.mode,
-    travel_area: AREA_SHORT[area],
-    traveller_category: st.cat
-  });
-
-}}
+  /* Tracking quotation berjaya */
+  lastQuote = { params: tripParams(area, n), totals };
+  queueTrack('quote_generated', lastQuote.params);
+}
 
 function waMessage(p, total, area, n, lines) {
   const annual = st.mode === 'annual';
@@ -342,20 +380,25 @@ function openPlan(id) {
   modal.showModal();
 }
 plansEl.addEventListener('click', e => { const b = e.target.closest('[data-detail]'); if (b) openPlan(b.dataset.detail); });
+  /* ===== Tracking lihat coverage plan ===== */
+const planParams = id => ({ ...lastQuote.params, plan_name: id, value: lastQuote.totals[id] });
+
+plansEl.addEventListener('click', e => {
+  const b = e.target.closest('[data-detail]');
+  if (!b || !lastQuote) return;
+  flushTrack();
+  trackEvent('plan_detail_view', planParams(b.dataset.detail));
+});
   /* ===== Tracking Plan Selected ===== */
 
 plansEl.addEventListener('click', e => {
 
   const link = e.target.closest('a[data-plan]');
 
-  if (!link) return;
+  if (!link || !lastQuote) return;
 
-  trackEvent('plan_selected', {
-    product_type: 'travel_takaful',
-    plan_name: link.dataset.plan,
-    trip_type: st.mode,
-    traveller_category: st.cat
-  });
+  flushTrack();
+  trackEvent('plan_selected', planParams(link.dataset.plan));
 
 });
 $$('[data-close-modal]').forEach(b => b.addEventListener('click', () => modal.close()));
